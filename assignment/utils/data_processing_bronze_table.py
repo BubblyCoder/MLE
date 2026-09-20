@@ -15,12 +15,12 @@ from pyspark.sql.functions import col
 from pyspark.sql.types import StringType, IntegerType, FloatType, DateType
 
 
-def process_bronze_table(snapshot_date_str, bronze_lms_directory, spark):
+def process_bronze_table(snapshot_date_str,source_path, bronze_lms_directory, spark):
     # prepare arguments
     snapshot_date = datetime.strptime(snapshot_date_str, "%Y-%m-%d")
     
     # connect to source back end - IRL connect to back end source system
-    csv_file_path = "data/lms_loan_daily.csv"
+    csv_file_path = source_path
 
     # load data - IRL ingest from back end source system
     df = spark.read.csv(csv_file_path, header=True, inferSchema=True).filter(col('snapshot_date') == snapshot_date)
