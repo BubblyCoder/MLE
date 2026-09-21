@@ -15,7 +15,14 @@ from pyspark.sql.functions import col
 from pyspark.sql.types import StringType, IntegerType, FloatType, DateType
 
 
-def process_bronze_table(snapshot_date_str,source_path, bronze_lms_directory, spark):
+def process_bronze_table(snapshot_date_str:str,source_path:str, bronze_lms_directory:str, spark, file_type: str):
+    """
+    snapshot_date : YYYY-mm-dd
+    source_path: path of files
+    bronze_lms_directory: pathway to export
+    spark: sparkconnect
+    file_type: 
+    """
     # prepare arguments
     snapshot_date = datetime.strptime(snapshot_date_str, "%Y-%m-%d")
     
@@ -27,7 +34,7 @@ def process_bronze_table(snapshot_date_str,source_path, bronze_lms_directory, sp
     print(snapshot_date_str + 'row count:', df.count())
     
     # save bronze table to datamart - IRL connect to database to write
-    partition_name = "bronze_loan_daily_" + snapshot_date_str.replace('-','_') + '.csv'
+    partition_name = f"bronze_{file_type}_" + snapshot_date_str.replace('-','_') + '.csv'
     filepath = bronze_lms_directory + partition_name
     df.toPandas().to_csv(filepath, index=False)
     print('saved to:', filepath)
