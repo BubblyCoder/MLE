@@ -195,8 +195,7 @@ def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_da
             "Total_EMI_per_month": FloatType(),
         }
         for column, new_type in remaining_type_map.items():
-            df = df.withColumn(column, F.col(column).cast(new_type))\
-                   .withColumn('from_file',F.lit(partition_name))
+            df = df.withColumn(column, F.col(column).cast(new_type))
 
     # save silver table - IRL connect to database to write
     partition_name = f"silver_{file_type}_" + snapshot_date_str.replace('-', '_') + '.parquet'

@@ -42,10 +42,6 @@ LOAN_SEGMENTS = {
     "Not Specified": "unknown",
 }
 
-# columns that are metadata/artifacts, never real features, even though their dtype
-# would otherwise route them into the numeric or categorical branches below
-NON_FEATURE_COLS = {"from_file"}
-
 
 def process_labels_gold_table(snapshot_date_str, silver_loan_daily_directory, gold_label_store_directory, spark, dpd, mob):
 
@@ -134,15 +130,16 @@ def process_features_gold_table(
     clickstream_id_cols = {"loan_id", "Customer_ID", "snapshot_date", "month_index", "loan_start_date"}
     clickstream_numeric_cols = [
         f.name for f in clickstream_long_df.schema.fields
-        if isinstance(f.dataType, NumericType)
-        and f.name not in clickstream_id_cols and f.name not in NON_FEATURE_COLS
+        if isinstance(f.dataType, NumericType) and f.name not in clickstream_id_cols
     ]
 
     # "_rolling5m" marks the intended lookback window (loan_start_date + 1..5 months);
     # rolling_window_start/end record the *actual* calendar span covered, for sanity-checking
     # that the window lines up with loan_start_date on inspection.
+    # NOTE: months_available was removed -- it counted month_index from the spine, which is
+    # always 1..5 regardless of whether clickstream actually matched, so it was a constant
+    # (always 5) and never measured real data coverage as intended.
     agg_exprs = [
-        F.countDistinct("month_index").alias("months_available"),
         F.min("snapshot_date").alias("rolling_window_start"),
         F.max("snapshot_date").alias("rolling_window_end"),
     ]
@@ -161,6 +158,8 @@ def process_features_gold_table(
 
     # =====================================================================
     # 2. financials + attributes -- static, one row per customer, no window
+    # Note: realise that the customer Id doesnt repeat itself it appears in e
+    #  file once...
     # =====================================================================
     static_df = (
         loan_df.select("loan_id", "Customer_ID")
@@ -173,14 +172,12 @@ def process_features_gold_table(
 
     static_numeric_cols = [
         f.name for f in static_df.schema.fields
-        if isinstance(f.dataType, NumericType)
-        and f.name not in static_id_cols and f.name not in NON_FEATURE_COLS
+        if isinstance(f.dataType, NumericType) and f.name not in static_id_cols
     ]
     static_string_cols = [
         f.name for f in static_df.schema.fields
         if isinstance(f.dataType, StringType)
         and f.name not in static_id_cols and f.name not in non_binary_strings
-        and f.name not in NON_FEATURE_COLS
     ]
 
     # preserve missingness as a signal, same as the rolling block above -- these are raw
@@ -229,11 +226,14 @@ def process_features_gold_table(
         loan_df.select("loan_id", "Customer_ID")
         .join(clickstream_gold_df, on=["loan_id", "Customer_ID"], how="left")
         .join(static_df, on=["loan_id", "Customer_ID"], how="left")
+        .withColumn("snapshot_date", F.lit(snapshot_date_str).cast(DateType()))
     )
 
     # NOTE: label is intentionally NOT joined in here -- gold_feature_store stays label-free
     # and reusable. process_labels_gold_table (called above) already wrote gold_label_store
-    # separately; join the two at training-set construction time instead.
+    # separately; join the two at training-set construction time instead. snapshot_date IS
+    # included though -- it's the same mob=6 observation date gold_label_store carries, needed
+    # for an out-of-time train/test split without requiring a join to labels first.
 
     # ---- save gold feature table ----
     partition_name = "gold_feature_store_" + snapshot_date_str.replace('-', '_') + '.parquet'

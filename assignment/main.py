@@ -165,6 +165,7 @@ for date_str in dates_str_lst:
 
 # -----------------------------------------
 #   Inpersist the memory to free up ram
+# again to safeguard any crashes
 # ----------------------------------------
 financials_all.unpersist()
 clickstream_all.unpersist()
@@ -180,3 +181,5 @@ feature_files = glob.glob(os.path.join(gold_feature_store_directory, "*"))
 feature_df = spark.read.option("header", "true").parquet(*feature_files)
 logger.info(f"feature_store row_count: {feature_df.count()}")
 # feature_df.show()
+
+spark.stop()
