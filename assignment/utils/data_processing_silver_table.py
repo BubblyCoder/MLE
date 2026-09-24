@@ -10,9 +10,12 @@ import pprint
 import pyspark
 import pyspark.sql.functions as F
 import argparse
+import logging
 
 from pyspark.sql.functions import col
 from pyspark.sql.types import StringType, IntegerType, FloatType, DateType
+
+logger = logging.getLogger(__name__)
 
 
 def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_daily_directory, spark, file_type: str):
@@ -30,7 +33,7 @@ def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_da
     partition_name = f"bronze_{file_type}_" + snapshot_date_str.replace('-', '_') + '.csv'
     filepath = bronze_lms_directory + partition_name
     df = spark.read.csv(filepath, header=True, inferSchema=True)
-    print('loaded from:', filepath, 'row count:', df.count())
+    logger.info(f"loaded from: {filepath} row count: {df.count()}")
 
     if file_type == 'loan_daily':
         # clean data: enforce schema / data type
@@ -76,7 +79,7 @@ def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_da
         # Tukey's fences
         lower_fence = q1 - 1.5 * iqr
         upper_fence = q3 + 1.5 * iqr
-        print(f"Age -- Q1: {q1}, Q3: {q3}, IQR: {iqr}, lower fence: {lower_fence}, upper fence: {upper_fence}")
+        logger.info(f"Age -- Q1: {q1}, Q3: {q3}, IQR: {iqr}, lower fence: {lower_fence}, upper fence: {upper_fence}")
 
         df = (
             df.withColumn(
@@ -133,7 +136,7 @@ def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_da
         q1_nba, q3_nba = df.approxQuantile("Num_Bank_Accounts", [0.25, 0.75], 0.01)
         iqr_nba = q3_nba - q1_nba
         upper_fence_nba = q3_nba + 1.5 * iqr_nba
-        print(f"Num_Bank_Accounts -- p95: {p95}, p99: {p99}, IQR upper fence: {upper_fence_nba}")
+        logger.info(f"Num_Bank_Accounts -- p95: {p95}, p99: {p99}, IQR upper fence: {upper_fence_nba}")
         df = df.withColumn(
             "Num_Bank_Accounts",
             F.when(F.col("Num_Bank_Accounts") > upper_fence_nba, int(round(upper_fence_nba))).otherwise(F.col("Num_Bank_Accounts"))
@@ -145,7 +148,7 @@ def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_da
         q1_nci, q3_nci = df.approxQuantile("Num_Credit_Inquiries", [0.25, 0.75], 0.01)
         iqr_nci = q3_nci - q1_nci
         upper_fence_nci = q3_nci + 1.5 * iqr_nci
-        print(f"Num_Credit_Inquiries -- p95: {p95_nci}, p99: {p99_nci}, IQR upper fence: {upper_fence_nci}")
+        logger.info(f"Num_Credit_Inquiries -- p95: {p95_nci}, p99: {p99_nci}, IQR upper fence: {upper_fence_nci}")
         df = df.withColumn(
             "Num_Credit_Inquiries",
             F.when(F.col("Num_Credit_Inquiries") > upper_fence_nci, int(round(upper_fence_nci))).otherwise(F.col("Num_Credit_Inquiries"))
@@ -199,6 +202,6 @@ def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_da
     partition_name = f"silver_{file_type}_" + snapshot_date_str.replace('-', '_') + '.parquet'
     filepath = silver_loan_daily_directory + partition_name
     df.write.mode("overwrite").parquet(filepath)
-    print('saved to:', filepath)
+    logger.info(f"saved to: {filepath}")
 
     return df

@@ -11,9 +11,12 @@ import pyspark
 import pyspark.sql.functions as F
 from pyspark.sql import Window
 import argparse
+import logging
 
 from pyspark.sql.functions import col
 from pyspark.sql.types import StringType, IntegerType, FloatType, DateType, NumericType
+
+logger = logging.getLogger(__name__)
 
 
 def sanitize(name: str) -> str:
@@ -53,7 +56,7 @@ def process_labels_gold_table(snapshot_date_str, silver_loan_daily_directory, go
     partition_name = "silver_loan_daily_" + snapshot_date_str.replace('-','_') + '.parquet'
     filepath = silver_loan_daily_directory + partition_name
     df = spark.read.parquet(filepath)
-    print('loaded from:', filepath, 'row count:', df.count())
+    logger.info(f"loaded from: {filepath} row count: {df.count()}")
 
     # get customer at mob
     df = df.filter(col("mob") == mob)
@@ -68,10 +71,10 @@ def process_labels_gold_table(snapshot_date_str, silver_loan_daily_directory, go
     # save gold table - IRL connect to database to write
     partition_name = "gold_label_store_" + snapshot_date_str.replace('-','_') + '.parquet'
     filepath = gold_label_store_directory + partition_name
-    df.write.mode("overwrite").parquet(filepath,partitionBy = 'snapshot_date')
+    df.write.mode("overwrite").parquet(filepath)
     # df.toPandas().to_parquet(filepath,
     #           compression='gzip')
-    print('saved to:', filepath)
+    logger.info(f"saved to: {filepath}")
 
     return df
 
@@ -79,15 +82,28 @@ def process_labels_gold_table(snapshot_date_str, silver_loan_daily_directory, go
 def process_features_gold_table(
     snapshot_date_str,
     silver_loan_daily_directory,
-    silver_financials_directory,
-    silver_clickstream_directory,
-    silver_attributes_directory,
+    financials_all,
+    clickstream_all,
+    attributes_all,
     gold_feature_store_directory,
     gold_label_store_directory,
     spark,
     dpd=30,
     mob=6,
+    occupation_segments=OCCUPATION_SEGMENTS,
+    loan_segments=LOAN_SEGMENTS,
 ):
+    """
+    financials and attributes are NOT monthly time series -- each Customer_ID has exactly
+    ONE row across the entire dataset (confirmed: 12,500 rows == 12,500 unique customers in
+    each source). snapshot_date there is just a random partition bucket, not a recurring
+    refresh. So they're joined in as static, single-value-per-customer features -- no
+    rolling window, no avg/std.
+
+    clickstream IS a genuine monthly time series (24 rows per customer, one per month), so
+    it's the only source that gets the rolling-5-month (months 1..5 relative to loan_start_date)
+    avg/std treatment.
+    """
     # reuse the existing label logic unchanged -- also writes gold_label_store as before
     labels_df = process_labels_gold_table(
         snapshot_date_str, silver_loan_daily_directory, gold_label_store_directory, spark, dpd, mob
@@ -104,39 +120,24 @@ def process_features_gold_table(
 
     months_lookback = mob - 1  # months 1..5 when mob=6
 
-    # ---- spine: one row per (loan_id, month_index, feature snapshot_date) ----
+    # =====================================================================
+    # 1. clickstream -- genuine monthly history -> rolling 5-month avg/std
+    # =====================================================================
     spine_df = (
         loan_df
         .withColumn("month_index", F.explode(F.sequence(F.lit(1), F.lit(months_lookback))))
         .withColumn("snapshot_date", F.add_months(col("loan_start_date"), col("month_index")).cast(DateType()))
     )
 
-    # ---- read every monthly silver partition at once (wildcard unions them) ----
-    financials_all = spark.read.parquet(silver_financials_directory + "*")
-    clickstream_all = spark.read.parquet(silver_clickstream_directory + "*")
-    attributes_all = spark.read.parquet(silver_attributes_directory + "*")
+    clickstream_long_df = spine_df.join(clickstream_all, on=["Customer_ID", "snapshot_date"], how="left")
 
-    monthly_features_df = (
-        financials_all
-        .join(clickstream_all, on=["Customer_ID", "snapshot_date"], how="outer")
-        .join(attributes_all, on=["Customer_ID", "snapshot_date"], how="outer")
-    )
+    clickstream_id_cols = {"loan_id", "Customer_ID", "snapshot_date", "month_index", "loan_start_date"}
+    clickstream_numeric_cols = [
+        f.name for f in clickstream_long_df.schema.fields
+        if isinstance(f.dataType, NumericType)
+        and f.name not in clickstream_id_cols and f.name not in NON_FEATURE_COLS
+    ]
 
-    # ---- attach whatever feature data exists for each loan's relative month ----
-    silver_long_df = spine_df.join(monthly_features_df, on=["Customer_ID", "snapshot_date"], how="left")
-
-    id_cols = {"loan_id", "Customer_ID", "snapshot_date", "month_index", "loan_start_date"}
-    non_binary_strings = {"Type_of_Loan_list", "Occupation"}
-
-    numeric_cols = [f.name for f in silver_long_df.schema.fields
-                    if isinstance(f.dataType, NumericType)
-                    and f.name not in id_cols and f.name not in NON_FEATURE_COLS]
-    string_cols = [f.name for f in silver_long_df.schema.fields
-                   if isinstance(f.dataType, StringType)
-                   and f.name not in id_cols and f.name not in non_binary_strings
-                   and f.name not in NON_FEATURE_COLS]
-
-    # ---- numeric: avg (+ std, except Age) over however many months actually exist ----
     # "_rolling5m" marks the intended lookback window (loan_start_date + 1..5 months);
     # rolling_window_start/end record the *actual* calendar span covered, for sanity-checking
     # that the window lines up with loan_start_date on inspection.
@@ -145,66 +146,99 @@ def process_features_gold_table(
         F.min("snapshot_date").alias("rolling_window_start"),
         F.max("snapshot_date").alias("rolling_window_end"),
     ]
-    for c in numeric_cols:
+    for c in clickstream_numeric_cols:
         agg_exprs.append(F.avg(c).alias(f"{c}_avg_rolling5m"))
-        if c != "Age":
-            agg_exprs.append(F.stddev(c).alias(f"{c}_std_rolling5m"))
+        agg_exprs.append(F.stddev(c).alias(f"{c}_std_rolling5m"))
 
-    gold_df = silver_long_df.groupBy("loan_id", "Customer_ID").agg(*agg_exprs)
+    clickstream_gold_df = clickstream_long_df.groupBy("loan_id", "Customer_ID").agg(*agg_exprs)
 
-    numeric_agg_cols = [c for c in gold_df.columns if c.endswith("_rolling5m")]
-    for c in numeric_agg_cols:
-        gold_df = gold_df.withColumn(f"{c}_was_null", col(c).isNull().cast(IntegerType()))
-    gold_df = gold_df.fillna(-999, subset=numeric_agg_cols)
+    # NOTE: values are left as null here, not imputed -- -999 would distort a distance/gradient
+    # based model (e.g. logistic regression). Impute at training time instead, once you know
+    # which model you're fitting.
+    rolling_cols = [c for c in clickstream_gold_df.columns if c.endswith("_rolling5m")]
+    for c in rolling_cols:
+        clickstream_gold_df = clickstream_gold_df.withColumn(f"{c}_was_null", col(c).isNull().cast(IntegerType()))
 
-    # ---- categoricals: most recent available snapshot per loan ----
-    w = Window.partitionBy("loan_id").orderBy(col("month_index").desc())
-    latest_df = (
-        silver_long_df
-        .withColumn("rn", F.row_number().over(w))
-        .filter(col("rn") == 1)
-        .select("loan_id", *string_cols, "Occupation", "Type_of_Loan_list")
+    # =====================================================================
+    # 2. financials + attributes -- static, one row per customer, no window
+    # =====================================================================
+    static_df = (
+        loan_df.select("loan_id", "Customer_ID")
+        .join(financials_all, on="Customer_ID", how="left")
+        .join(attributes_all, on="Customer_ID", how="left")
     )
 
-    for c in string_cols:
-        distinct_vals = [r[0] for r in latest_df.select(c).distinct().collect() if r[0] is not None]
+    static_id_cols = {"loan_id", "Customer_ID"}
+    non_binary_strings = {"Type_of_Loan_list", "Occupation"}
+
+    static_numeric_cols = [
+        f.name for f in static_df.schema.fields
+        if isinstance(f.dataType, NumericType)
+        and f.name not in static_id_cols and f.name not in NON_FEATURE_COLS
+    ]
+    static_string_cols = [
+        f.name for f in static_df.schema.fields
+        if isinstance(f.dataType, StringType)
+        and f.name not in static_id_cols and f.name not in non_binary_strings
+        and f.name not in NON_FEATURE_COLS
+    ]
+
+    # preserve missingness as a signal, same as the rolling block above -- these are raw
+    # single values (e.g. Amount_invested_monthly, Monthly_Balance) that your silver layer
+    # already nulls out for known garbage placeholders. Left as null, not imputed -- see NOTE
+    # above the clickstream block.
+    for c in static_numeric_cols:
+        static_df = static_df.withColumn(f"{c}_was_null", col(c).isNull().cast(IntegerType()))
+
+    # ---- plain categoricals -> one-hot (Credit_Mix, Payment_of_Min_Amount, Payment_Behaviour) ----
+    for c in static_string_cols:
+        distinct_vals = [r[0] for r in static_df.select(c).distinct().collect() if r[0] is not None]
         for v in distinct_vals:
-            latest_df = latest_df.withColumn(f"{c}_{sanitize(v)}", (col(c) == v).cast(IntegerType()))
-        latest_df = latest_df.drop(c)
+            static_df = static_df.withColumn(f"{c}_{sanitize(v)}", (col(c) == v).cast(IntegerType()))
+        static_df = static_df.drop(c)
 
     # ---- Occupation -> segment binaries, with an explicit "unknown" bucket ----
     # coalesce catches both a true-null Occupation (silver already nulls the "_______" marker)
-    # and, defensively, any occupation string not covered by OCCUPATION_SEGMENTS.
-    occ_map_expr = F.create_map([F.lit(x) for pair in OCCUPATION_SEGMENTS.items() for x in pair])
-    latest_df = latest_df.withColumn(
+    # and, defensively, any occupation string not covered by occupation_segments.
+    occ_map_expr = F.create_map([F.lit(x) for pair in occupation_segments.items() for x in pair])
+    static_df = static_df.withColumn(
         "occupation_segment",
         F.coalesce(occ_map_expr[col("Occupation")], F.lit("unknown"))
     )
-    occupation_segment_values = sorted(set(OCCUPATION_SEGMENTS.values())) + ["unknown"]
+    occupation_segment_values = sorted(set(occupation_segments.values())) + ["unknown"]
     for seg in occupation_segment_values:
-        latest_df = latest_df.withColumn(f"occupation_{seg}", (col("occupation_segment") == seg).cast(IntegerType()))
-    latest_df = latest_df.drop("Occupation", "occupation_segment")
+        static_df = static_df.withColumn(f"occupation_{seg}", (col("occupation_segment") == seg).cast(IntegerType()))
+    static_df = static_df.drop("Occupation", "occupation_segment")
 
     # ---- Type_of_Loan_list -> risk-informed segment binaries ----
-    for seg in sorted(set(LOAN_SEGMENTS.values())):
-        types_in_seg = [t for t, s in LOAN_SEGMENTS.items() if s == seg]
-        latest_df = latest_df.withColumn(
+    for seg in sorted(set(loan_segments.values())):
+        types_in_seg = [t for t, s in loan_segments.items() if s == seg]
+        static_df = static_df.withColumn(
             f"has_{seg}_loan",
             F.when(
                 F.size(F.array_intersect(col("Type_of_Loan_list"), F.array(*[F.lit(t) for t in types_in_seg]))) > 0, 1
             ).otherwise(0)
         )
-    latest_df = latest_df.drop("Type_of_Loan_list")
+    static_df = static_df.drop("Type_of_Loan_list")
 
-    gold_df = gold_df.join(latest_df, on="loan_id", how="left")
+    # =====================================================================
+    # 3. combine -- start from loan_df's full mob-cohort so no loan is dropped
+    #    even if its customer has zero clickstream history
+    # =====================================================================
+    gold_df = (
+        loan_df.select("loan_id", "Customer_ID")
+        .join(clickstream_gold_df, on=["loan_id", "Customer_ID"], how="left")
+        .join(static_df, on=["loan_id", "Customer_ID"], how="left")
+    )
 
-    # ---- attach the label produced above ----
-    gold_df = gold_df.join(labels_df.select("loan_id", "label", "label_def"), on="loan_id", how="inner")
+    # NOTE: label is intentionally NOT joined in here -- gold_feature_store stays label-free
+    # and reusable. process_labels_gold_table (called above) already wrote gold_label_store
+    # separately; join the two at training-set construction time instead.
 
     # ---- save gold feature table ----
     partition_name = "gold_feature_store_" + snapshot_date_str.replace('-', '_') + '.parquet'
     filepath = gold_feature_store_directory + partition_name
     gold_df.write.mode("overwrite").parquet(filepath)
-    print('saved to:', filepath)
+    logger.info(f"saved to: {filepath}")
 
     return gold_df
