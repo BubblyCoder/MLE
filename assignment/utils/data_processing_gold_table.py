@@ -42,6 +42,23 @@ LOAN_SEGMENTS = {
     "Not Specified": "unknown",
 }
 
+# fixed, hardcoded per column -- NOT derived per-run from .distinct(). If category discovery
+# ran fresh every month, a rare value missing from one month's ~500-loan cohort would silently
+# add or drop a one-hot column, giving different months' gold_feature_store files different
+# schemas. Values below are the full universe confirmed against the raw source data.
+STATIC_CATEGORICAL_VALUES = {
+    "Credit_Mix": ["Bad", "Good", "Standard"],
+    "Payment_of_Min_Amount": ["NM", "No", "Yes"],
+    "Payment_Behaviour": [
+        "High_spent_Large_value_payments",
+        "High_spent_Medium_value_payments",
+        "High_spent_Small_value_payments",
+        "Low_spent_Large_value_payments",
+        "Low_spent_Medium_value_payments",
+        "Low_spent_Small_value_payments",
+    ],
+}
+
 
 def process_labels_gold_table(snapshot_date_str, silver_loan_daily_directory, gold_label_store_directory, spark, dpd, mob):
 
@@ -168,16 +185,10 @@ def process_features_gold_table(
     )
 
     static_id_cols = {"loan_id", "Customer_ID"}
-    non_binary_strings = {"Type_of_Loan_list", "Occupation"}
 
     static_numeric_cols = [
         f.name for f in static_df.schema.fields
         if isinstance(f.dataType, NumericType) and f.name not in static_id_cols
-    ]
-    static_string_cols = [
-        f.name for f in static_df.schema.fields
-        if isinstance(f.dataType, StringType)
-        and f.name not in static_id_cols and f.name not in non_binary_strings
     ]
 
     # preserve missingness as a signal, same as the rolling block above -- these are raw
@@ -187,10 +198,9 @@ def process_features_gold_table(
     for c in static_numeric_cols:
         static_df = static_df.withColumn(f"{c}_was_null", col(c).isNull().cast(IntegerType()))
 
-    # ---- plain categoricals -> one-hot (Credit_Mix, Payment_of_Min_Amount, Payment_Behaviour) ----
-    for c in static_string_cols:
-        distinct_vals = [r[0] for r in static_df.select(c).distinct().collect() if r[0] is not None]
-        for v in distinct_vals:
+    # ---- plain categoricals -> one-hot, fixed category list (see STATIC_CATEGORICAL_VALUES) ----
+    for c, values in STATIC_CATEGORICAL_VALUES.items():
+        for v in values:
             static_df = static_df.withColumn(f"{c}_{sanitize(v)}", (col(c) == v).cast(IntegerType()))
         static_df = static_df.drop(c)
 

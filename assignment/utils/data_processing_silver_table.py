@@ -26,17 +26,15 @@ def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_da
     spark: sparkconnect
     file_type: 'loan_daily' | 'clickstream' | 'attributes' | 'financials'
     """
-    # prepare arguments
+
     snapshot_date = datetime.strptime(snapshot_date_str, "%Y-%m-%d")
 
-    # connect to bronze table
     partition_name = f"bronze_{file_type}_" + snapshot_date_str.replace('-', '_') + '.csv'
     filepath = bronze_lms_directory + partition_name
     df = spark.read.csv(filepath, header=True, inferSchema=True)
     logger.info(f"loaded from: {filepath} row count: {df.count()}")
 
     if file_type == 'loan_daily':
-        # clean data: enforce schema / data type
         column_type_map = {
             "loan_id": StringType(),
             "Customer_ID": StringType(),
@@ -72,20 +70,10 @@ def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_da
         for column, new_type in column_type_map.items():
             df = df.withColumn(column, col(column).cast(new_type))
 
-        # get Q1 and Q3 for Age
-        q1, q3 = df.approxQuantile("Age", [0.25, 0.75], 0.01)
-        iqr = q3 - q1
-
-        # Tukey's fences
-        lower_fence = q1 - 1.5 * iqr
-        upper_fence = q3 + 1.5 * iqr
-        logger.info(f"Age -- Q1: {q1}, Q3: {q3}, IQR: {iqr}, lower fence: {lower_fence}, upper fence: {upper_fence}")
-
         df = (
             df.withColumn(
                 "Age",
                 F.when(F.col("Age") < 0, None)  # negative ages e.g. -500
-                 .when(F.col("Age") > upper_fence, int(round(upper_fence)))
                  .otherwise(F.col("Age"))
             )
             .withColumn(
@@ -112,7 +100,7 @@ def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_da
         for column, new_type in trailing_underscore_cols.items():
             df = df.withColumn(column, F.regexp_replace(F.col(column), '_$', '').cast(new_type))
 
-        # Num_of_Loan can't be negative -- treat as missing
+        # Num_of_Loan can't be negative -- treat is as null
         df = df.withColumn("Num_of_Loan", F.when(F.col("Num_of_Loan") < 0, None).otherwise(F.col("Num_of_Loan")))
 
         # ---- columns where a literal "_" is the missing-value marker ----
@@ -128,31 +116,12 @@ def process_silver_table(snapshot_date_str, bronze_lms_directory, silver_loan_da
                 F.when(F.col(column).rlike(r'^__.*__$'), F.lit(None)).otherwise(F.col(column))
             ).withColumn(column, F.col(column).cast(FloatType()))
 
-        # ---- Num_Bank_Accounts: -1 sentinel -> null, cap absurd values via IQR ----
+        # ---- Num_Bank_Accounts: ----
+   
         df = df.withColumn("Num_Bank_Accounts", F.col("Num_Bank_Accounts").cast(IntegerType()))
         df = df.withColumn("Num_Bank_Accounts", F.when(F.col("Num_Bank_Accounts") == -1, None).otherwise(F.col("Num_Bank_Accounts")))
 
-        p95, p99 = df.approxQuantile("Num_Bank_Accounts", [0.95, 0.99], 0.01)
-        q1_nba, q3_nba = df.approxQuantile("Num_Bank_Accounts", [0.25, 0.75], 0.01)
-        iqr_nba = q3_nba - q1_nba
-        upper_fence_nba = q3_nba + 1.5 * iqr_nba
-        logger.info(f"Num_Bank_Accounts -- p95: {p95}, p99: {p99}, IQR upper fence: {upper_fence_nba}")
-        df = df.withColumn(
-            "Num_Bank_Accounts",
-            F.when(F.col("Num_Bank_Accounts") > upper_fence_nba, int(round(upper_fence_nba))).otherwise(F.col("Num_Bank_Accounts"))
-        )
-
-        # ---- Num_Credit_Inquiries: also has absurdly high values -> cap via IQR ----
         df = df.withColumn("Num_Credit_Inquiries", F.col("Num_Credit_Inquiries").cast(IntegerType()))
-        p95_nci, p99_nci = df.approxQuantile("Num_Credit_Inquiries", [0.95, 0.99], 0.01)
-        q1_nci, q3_nci = df.approxQuantile("Num_Credit_Inquiries", [0.25, 0.75], 0.01)
-        iqr_nci = q3_nci - q1_nci
-        upper_fence_nci = q3_nci + 1.5 * iqr_nci
-        logger.info(f"Num_Credit_Inquiries -- p95: {p95_nci}, p99: {p99_nci}, IQR upper fence: {upper_fence_nci}")
-        df = df.withColumn(
-            "Num_Credit_Inquiries",
-            F.when(F.col("Num_Credit_Inquiries") > upper_fence_nci, int(round(upper_fence_nci))).otherwise(F.col("Num_Credit_Inquiries"))
-        )
 
         # ---- Type_of_Loan: "A, B, and C" -> clean, deduped list per row ----
         df = df.withColumn(
