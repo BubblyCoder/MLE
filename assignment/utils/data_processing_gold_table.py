@@ -75,7 +75,7 @@ def process_labels_gold_table(snapshot_date_str, silver_loan_daily_directory, go
     df = df.filter(col("mob") == mob)
 
     # get label
-    df = df.withColumn("label", F.when(col("dpd") >= dpd, 1).otherwise(0).cast(IntegerType()))
+    df = df.withColumn("label", F.when(F.col("dpd") >= dpd, 1).otherwise(0).cast(IntegerType()))
     df = df.withColumn("label_def", F.lit(str(dpd)+'dpd_'+str(mob)+'mob').cast(StringType()))
 
     # select columns to save
@@ -124,7 +124,7 @@ def process_features_gold_table(
     loan_filepath = silver_loan_daily_directory + loan_partition_name
     loan_df = (
         spark.read.parquet(loan_filepath)
-        .filter(col("mob") == mob)
+        .filter(F.col("mob") == mob)
         .select("loan_id", "Customer_ID", "loan_start_date")
     )
 
@@ -136,7 +136,7 @@ def process_features_gold_table(
     spine_df = (
         loan_df
         .withColumn("month_index", F.explode(F.sequence(F.lit(1), F.lit(months_lookback))))
-        .withColumn("snapshot_date", F.add_months(col("loan_start_date"), col("month_index")).cast(DateType()))
+        .withColumn("snapshot_date", F.add_months(F.col("loan_start_date"), col("month_index")).cast(DateType()))
     )
 
     clickstream_long_df = spine_df.join(clickstream_all, on=["Customer_ID", "snapshot_date"], how="left")
