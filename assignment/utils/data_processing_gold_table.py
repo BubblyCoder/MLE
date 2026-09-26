@@ -109,10 +109,7 @@ def process_features_gold_table(
     """
     financials and attributes are NOT monthly time series -- each Customer_ID has exactly
     ONE row across the entire dataset (confirmed: 12,500 rows == 12,500 unique customers in
-    each source). snapshot_date there is just a random partition bucket, not a recurring
-    refresh. So they're joined in as static, single-value-per-customer features -- no
-    rolling window, no avg/std.
-
+    each source)
     clickstream IS a genuine monthly time series (24 rows per customer, one per month), so
     it's the only source that gets the rolling-5-month (months 1..5 relative to loan_start_date)
     avg/std treatment.
