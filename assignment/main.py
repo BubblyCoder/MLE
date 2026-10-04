@@ -153,6 +153,7 @@ for date_str in dates_str_lst:
         spark,
         dpd=30,
         mob=6,
+        lookback_months=3,  # clickstream months strictly before loan_start_date
     )
 
 # -----------------------

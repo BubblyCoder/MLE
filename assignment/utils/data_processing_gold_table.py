@@ -103,16 +103,19 @@ def process_features_gold_table(
     spark,
     dpd=30,
     mob=6,
+    lookback_months=3,
     occupation_segments=OCCUPATION_SEGMENTS,
     loan_segments=LOAN_SEGMENTS,
 ):
     """
     financials and attributes are NOT monthly time series -- each Customer_ID has exactly
     ONE row across the entire dataset (confirmed: 12,500 rows == 12,500 unique customers in
-    each source)
+    each source), dated exactly at loan_start_date.
     clickstream IS a genuine monthly time series (24 rows per customer, one per month), so
-    it's the only source that gets the rolling-5-month (months 1..5 relative to loan_start_date)
-    avg/std treatment.
+    it's the only source that gets rolling avg/std over the `lookback_months` months strictly
+    BEFORE loan_start_date (application-time features -- nothing after the application is used).
+    `lookback_months` can be an int or a list (e.g. [1, 3, 6]); a list produces one set of
+    columns per window, suffixed _rolling{N}m.
     """
     # reuse the existing label logic unchanged -- also writes gold_label_store as before
     labels_df = process_labels_gold_table(
@@ -128,15 +131,18 @@ def process_features_gold_table(
         .select("loan_id", "Customer_ID", "loan_start_date")
     )
 
-    months_lookback = mob - 1  # months 1..5 when mob=6
+    # =====================================================================
+    # 1. clickstream -- months -1..-N relative to loan_start_date, for each N in lookback_months
+    #    The loan-start month itself is excluded: we can't tell whether that month's
+    #    clickstream was recorded before or after the application.
+    # =====================================================================
+    lookbacks = sorted({lookback_months} if isinstance(lookback_months, int) else set(lookback_months))
 
-    # =====================================================================
-    # 1. clickstream -- genuine monthly history -> rolling 5-month avg/std
-    # =====================================================================
+    # one spine + join covering the longest window; each shorter window filters it
     spine_df = (
         loan_df
-        .withColumn("month_index", F.explode(F.sequence(F.lit(1), F.lit(months_lookback))))
-        .withColumn("snapshot_date", F.add_months(F.col("loan_start_date"), col("month_index")).cast(DateType()))
+        .withColumn("month_index", F.explode(F.sequence(F.lit(1), F.lit(max(lookbacks)))))
+        .withColumn("snapshot_date", F.add_months(F.col("loan_start_date"), -col("month_index")).cast(DateType()))
     )
 
     clickstream_long_df = spine_df.join(clickstream_all, on=["Customer_ID", "snapshot_date"], how="left")
@@ -147,28 +153,35 @@ def process_features_gold_table(
         if isinstance(f.dataType, NumericType) and f.name not in clickstream_id_cols
     ]
 
-    # "_rolling5m" marks the intended lookback window (loan_start_date + 1..5 months);
-    # rolling_window_start/end record the *actual* calendar span covered, for sanity-checking
-    # that the window lines up with loan_start_date on inspection.
-    # NOTE: months_available was removed -- it counted month_index from the spine, which is
-    # always 1..5 regardless of whether clickstream actually matched, so it was a constant
-    # (always 5) and never measured real data coverage as intended.
-    agg_exprs = [
-        F.min("snapshot_date").alias("rolling_window_start"),
-        F.max("snapshot_date").alias("rolling_window_end"),
-    ]
-    for c in clickstream_numeric_cols:
-        agg_exprs.append(F.avg(c).alias(f"{c}_avg_rolling5m"))
-        agg_exprs.append(F.stddev(c).alias(f"{c}_std_rolling5m"))
-
-    clickstream_gold_df = clickstream_long_df.groupBy("loan_id", "Customer_ID").agg(*agg_exprs)
-
+    # rolling_window_start/end_{N}m record the calendar span covered -- both should fall before
+    # loan_start_date, which makes the window easy to sanity-check on inspection.
     # NOTE: values are left as null here, not imputed -- -999 would distort a distance/gradient
-    # based model (e.g. logistic regression). Impute at training time instead, once you know
-    # which model you're fitting.
-    rolling_cols = [c for c in clickstream_gold_df.columns if c.endswith("_rolling5m")]
-    for c in rolling_cols:
-        clickstream_gold_df = clickstream_gold_df.withColumn(f"{c}_was_null", col(c).isNull().cast(IntegerType()))
+    # based model (e.g. logistic regression). Impute at training time instead.
+    clickstream_gold_df = None
+    
+    for lb in lookbacks:
+        suffix = f"_rolling{lb}m"
+        agg_exprs = [
+            F.min("snapshot_date").alias(f"rolling_window_start_{lb}m"),
+            F.max("snapshot_date").alias(f"rolling_window_end_{lb}m"),
+        ]
+        for c in clickstream_numeric_cols:
+            agg_exprs.append(F.avg(c).alias(f"{c}_avg{suffix}"))
+            agg_exprs.append(F.stddev(c).alias(f"{c}_std{suffix}"))
+
+        window_df = (
+            clickstream_long_df
+            .filter(col("month_index") <= lb)
+            .groupBy("loan_id", "Customer_ID")
+            .agg(*agg_exprs)
+        )
+        for c in [c for c in window_df.columns if c.endswith(suffix)]:
+            window_df = window_df.withColumn(f"{c}_was_null", col(c).isNull().cast(IntegerType()))
+
+        clickstream_gold_df = (
+            window_df if clickstream_gold_df is None
+            else clickstream_gold_df.join(window_df, on=["loan_id", "Customer_ID"], how="inner")
+        )
 
     # =====================================================================
     # 2. financials + attributes -- static, one row per customer, no window
