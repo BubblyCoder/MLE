@@ -4,31 +4,20 @@ import numpy as np
 
 """
 
-Train : applications 2023-10-01 to 2024-09-01 (inclusive, 12 monthly snapshots) to take into account all forms of seasonality.
-OOT1  : applications in 2024-10
-OOT2  : applications in 2024-11
-OOT3  : applications in 2024-12
+Train : snapshots 2023-09-01 to 2024-09-01 (inclusive, 13 monthly snapshots) to take into account all forms of seasonality.
+OOT1  : snapshot 2024-10
+OOT2  : snapshot 2024-11
+OOT3  : snapshot 2024-12
 
- 
-Split on the APPLICATION date (the feature snapshot date the label is joined to),
-not on the date the label was observed.
+
+Split on snapshot_date (the mob-6 label observation month); features are taken as of
+loan_start_date, 6 months earlier.
 """
 date_col = 'snapshot_date'
 label_col = 'label'
 
-features_df = spark.read.parquet("datamart/gold/feature_store/*parquet")
-features_df =  features_df.select(features_df.colRegex('`^(?!.*_null$).*$`'))
-label_df = spark.read.parquet("datamart/gold/label_store/*parquet")
-
-
-#additional_cols_to_drop
-drop_cols = ['loan_id','label_def','rolling_window_start','rolling_window_end']
-
-combine = features_df.join(label_df,['Customer_ID','snapshot_date'],'left')\
-                        .drop(*drop_cols)
-
 default_split_period = {
-    "train": ["2023-10-01","2024-09-01"],
+    "train": ["2023-09-01","2024-09-01"],
     "oot1": ["2024-10-01","2024-10-31"],
     "oot2": ["2024-11-01","2024-11-30"],
     "oot3": ["2024-12-01","2024-12-31"]
@@ -54,17 +43,19 @@ def timesplit(df: pd.DataFrame, split_period: dict = default_split_period, date_
     splits = {}
     
     for key, (start_date, end_date) in split_period.items():
-        splits[key] = df.filter((df[date_col] >= start_date) & (df[date_col] <= end_date))
-    if not splits.limit(1).count() == 0:
-        raise ValueError("No splits were created. Please check the split_period and date_col parameters.")
-    
+        splits[key] = df[(df[date_col] >= start_date) & (df[date_col] <= end_date)]
+
+    empty = [key for key, part in splits.items() if len(part) == 0]
+    if empty:
+        raise ValueError(f"Empty splits: {empty}. Check split_period and date_col.")
+
     return splits
 
 # ------------------------------------------------------------------
 # Summary Function to identify the splits and their characteristics
 # ------------------------------------------------------------------
 
-def summarise(splits: dict, date_col: str = DATE_COL, label_col: str = LABEL_COL) -> pd.DataFrame:
+def summarise(splits: dict, date_col: str = date_col, label_col: str = label_col) -> pd.DataFrame:
     """One row per split: date range, size, default rate, missing labels.
     This function helps to identify the characteristics of each split, including the date range,
       number of rows, default rate, and missing labels.
@@ -87,7 +78,7 @@ def summarise(splits: dict, date_col: str = DATE_COL, label_col: str = LABEL_COL
 # Cross Validation function 
 # ------------------------------------------------------------------
 
-def month_cv_folds(train_df, n_splits=4, gap=0, test_months=1, date_col=DATE_COL):
+def month_cv_folds(train_df, n_splits=4, gap=0, test_months=1, date_col=date_col):
     """
     Function to create cross-validation folds based on months.
     

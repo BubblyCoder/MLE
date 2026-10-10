@@ -1,49 +1,26 @@
-FROM python:3.12-slim
+# Start from Airflow's official image, on Python 3.10
+FROM apache/airflow:2.10.5-python3.10
 
-# Set non-interactive mode for apt-get
+# Switch to root so we can install system software
+USER root
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install Java (OpenJDK 17 headless), procps (for 'ps') and bash
+# Install Java (Spark needs it), procps and bash
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends default-jdk-headless procps bash && \
-    rm -rf /var/lib/apt/lists/* && \
-    # Ensure Spark's scripts run with bash instead of dash
-    ln -sf /bin/bash /bin/sh && \
-    # Create expected JAVA_HOME directory and symlink the java binary there
-    mkdir -p /usr/lib/jvm/java-17-openjdk-amd64/bin && \
-    ln -s "$(which java)" /usr/lib/jvm/java-17-openjdk-amd64/bin/java
+    apt-get install -y --no-install-recommends openjdk-17-jdk-headless procps bash && \
+    rm -rf /var/lib/apt/lists/* 
 
-# Set JAVA_HOME to the directory expected by Spark
+# Tell Spark where Java is
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 ENV PATH=$PATH:$JAVA_HOME/bin
 
-# Set the working directory
 WORKDIR /app
-
-# Copy the requirements file into the container
 COPY requirements.txt ./
 
-# Install Python dependencies
+# Switch back to the normal airflow user before installing Python packages
+USER airflow
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Create a non-root user matching the host UID/GID so files written into the
-# bind-mounted /app stay owned by the host user instead of root
-ARG UID=1000
-ARG GID=1000
-RUN groupadd -g $GID appuser && \
-    useradd -m -u $UID -g $GID appuser && \
-    chown -R appuser:appuser /app
-ENV HOME=/home/appuser
-USER appuser
 
-# Expose the default JupyterLab port
-EXPOSE 8888
-
-# Create a volume mount point for notebooks
-VOLUME /app
-
-# Enable JupyterLab via environment variable
-ENV JUPYTER_ENABLE_LAB=yes
-
-# Set up the command to run JupyterLab
-CMD ["jupyter", "lab", "--ip=0.0.0.0", "--port=8888", "--no-browser", "--notebook-dir=/app"]
+# Let any user in group 0 (e.g. your WSL user via AIRFLOW_UID) write to the installed packages' folders
+RUN chmod -R g+rwX /home/airflow/.local
