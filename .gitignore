@@ -235,3 +235,6 @@ assignment2/
 *.pdf
 *.csv
 *.xlsx
+
+#ignore lab 5
+lab5/
