@@ -111,6 +111,7 @@ def save_predictions(preds: pd.DataFrame, snapshot_date: str, artefact: dict) ->
 
 def main(snapshot_date: str):
     logger.info(f"=== inference start: {snapshot_date} ===")
+    spark = None
     try:
         artefact = load_production_model()
         spark = get_spark()
