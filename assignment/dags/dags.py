@@ -22,7 +22,7 @@ with DAG(
 
     model_inference =  BashOperator(
         task_id = "model_inference",
-        bash_command = "cd / app && python model_inference.py -- snapshotdate {{ ds }}"
+        bash_command = "cd /app && python model_inference.py --snapshotdate {{ ds }}"
 
     )
 
@@ -30,3 +30,5 @@ with DAG(
         task_id="model_monitor",
         bash_command="cd /app && python model_monitor.py --snapshotdate {{ ds }}",
     )
+
+model_inference >> model_monitor
