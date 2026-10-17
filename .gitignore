@@ -237,4 +237,5 @@ assignment2/
 *.xlsx
 
 #ignore lab 5
-lab5/model_bank/
+lab5/
+model_bank/
