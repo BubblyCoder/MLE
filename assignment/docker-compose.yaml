@@ -39,6 +39,9 @@ services:
   jupyter:
     <<: *airflow-common
     container_name: assignment_jupyter_lab
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
     ports:
       - "8888:8888"
     command: ["bash", "-c", "jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --notebook-dir=/app --ServerApp.token='' --ServerApp.disable_check_xsrf=True --ServerApp.allow_origin=*"]
